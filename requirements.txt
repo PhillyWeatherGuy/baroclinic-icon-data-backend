@@ -1,0 +1,9 @@
+numpy
+scipy
+xarray
+cfgrib
+eccodes
+contourpy
+opencv-python-headless
+netCDF4
+huggingface_hub>=1.5.0
