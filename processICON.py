@@ -549,12 +549,80 @@ def assemble_contour_file(steps_dict):
 # ---------------------------------------------------------------------------
 # Field Dependency Collection & Per-Hour Deduplicated Downloads
 # ---------------------------------------------------------------------------
+_ICON_LAYER_LEVEL_DEFAULTS = {
+    "ivt": [1000, 925, 850, 700, 600, 500, 400, 300],
+    "mt_1000_700": [1000, 925, 850, 700],
+    "mt_850_700": [850, 700],
+    "mt_850_500": [850, 700, 600, 500],
+    "mt_700_500": [700, 600, 500],
+    "qdiv_700_500": [700, 600, 500],
+    "qdiv_850_500": [850, 700, 600, 500],
+    "qdiv_500_300": [500, 400, 300],
+    "sepv_700_500": [700, 500],
+    "sepv_850_700": [850, 700],
+    "theta_2pvu": [500, 400, 300, 250, 200, 150, 100],
+    "omega850_700": [850, 700],
+    "omega700_500": [700, 500],
+}
+
+
+def _cfg_levels(cfg, pid):
+    val = cfg.get("levelist")
+    if val is None:
+        val = cfg.get("levels")
+    if val is None:
+        val = cfg.get("level")
+    if val is not None:
+        return [int(x) for x in val] if isinstance(val, list) else [int(val)]
+    if pid in _ICON_LAYER_LEVEL_DEFAULTS:
+        return list(_ICON_LAYER_LEVEL_DEFAULTS[pid])
+    return [int(n) for n in re.findall(r"\d+", pid)]
+
+
+def _cfg_level(cfg, pid):
+    lvls = _cfg_levels(cfg, pid)
+    if not lvls:
+        raise ValueError(f"Cannot determine pressure level for '{pid}'")
+    return lvls[0]
+
+
+def _cfg_clim_key(cfg, pid):
+    return cfg.get("clim_key") or (pid[:-5] if pid.endswith("_anom") else pid)
+
+
+def _cfg_derived(cfg, pid):
+    d = cfg.get("derived")
+    if d:
+        return d
+    if pid.startswith("kuchera"):
+        return "kuchera_snow"
+    if pid.startswith("sdepth"):
+        return "snow_depth"
+    if pid.startswith("fzra"):
+        return "fzra"
+    if pid == "ivt":
+        return "ivt"
+    if pid.startswith("mt_"):
+        return "moisture_transport"
+    if pid.startswith("qvec_"):
+        return "q_vector"
+    if pid.startswith("qdiv_"):
+        return "q_div_layer"
+    if pid.startswith("tadv_"):
+        return "temp_adv_fronto"
+    if pid.startswith("sepv_"):
+        return "sepv_layer"
+    if pid == "theta_2pvu":
+        return "theta_2pvu"
+    return None
+
+
 def collect_needed_fields(param_configs, step):
     sfc = set()
     pl = set()  # (VAR, level_hpa)
 
     for pid, cfg in param_configs.items():
-        derived = cfg.get("derived")
+        derived = _cfg_derived(cfg, pid)
         if pid in ("2t", "2t_anom"):
             sfc.add("T_2M")
         elif pid == "2d":
@@ -610,19 +678,19 @@ def collect_needed_fields(param_configs, step):
         elif pid == "pva":
             pl.add(("U", 500)); pl.add(("V", 500)); pl.add(("FI", 500))
         elif pid in ("vo850", "vo700"):
-            l = int(cfg["levelist"])
+            l = _cfg_level(cfg, pid)
             pl.add(("U", l)); pl.add(("V", l))
         elif pid == "z500" or (pid.startswith("z") and pid.endswith("_anom")):
-            pl.add(("FI", int(cfg["levelist"])))
+            pl.add(("FI", _cfg_level(cfg, pid)))
         elif pid.startswith("t") and not pid.startswith(("tp", "tadv", "tcc", "theta")):
-            l = int(cfg["levelist"])
+            l = _cfg_level(cfg, pid)
             pl.add(("T", l))
         elif pid.startswith("rh"):
-            pl.add(("RELHUM", int(cfg["levelist"])))
+            pl.add(("RELHUM", _cfg_level(cfg, pid)))
         elif pid.startswith("w") and pid != "w10":
-            l = int(cfg["levelist"])
+            l = _cfg_level(cfg, pid)
             pl.add(("U", l)); pl.add(("V", l))
-            if cfg.get("contour_source"):
+            if cfg.get("contour_source") or cfg.get("contours"):
                 pl.add(("FI", l))
         elif pid == "lr700_500_anom":
             for l in (700, 500):
@@ -631,14 +699,14 @@ def collect_needed_fields(param_configs, step):
             for l in ICON_PL_LEVELS:
                 pl.add(("U", l)); pl.add(("V", l))
         elif derived in ("ivt", "moisture_transport"):
-            for l in cfg["levelist"]:
+            for l in _cfg_levels(cfg, pid):
                 pl.add(("RELHUM", int(l))); pl.add(("T", int(l)))
                 pl.add(("U", int(l))); pl.add(("V", int(l)))
         elif derived in ("q_vector", "q_div_layer"):
-            for l in cfg["levelist"]:
+            for l in _cfg_levels(cfg, pid):
                 pl.add(("T", int(l))); pl.add(("FI", int(l)))
         elif derived in ("temp_adv_fronto", "sepv_layer", "theta_2pvu"):
-            for l in cfg["levelist"]:
+            for l in _cfg_levels(cfg, pid):
                 pl.add(("T", int(l))); pl.add(("U", int(l))); pl.add(("V", int(l)))
 
     return sorted(sfc), sorted(pl)
@@ -681,7 +749,7 @@ def is_sequential_param(pid, cfg):
         return True
     if pid in ("asnow", "asnow_6h", "asnow_24h", "asnow_48h"):
         return True
-    if cfg.get("is_max_accum") or cfg.get("derived") in ("kuchera_snow", "snow_depth", "fzra"):
+    if cfg.get("is_max_accum") or _cfg_derived(cfg, pid) in ("kuchera_snow", "snow_depth", "fzra"):
         return True
     return False
 
@@ -706,7 +774,7 @@ def compute_independent_params(param_configs, step, sfc, pl, target_date, chosen
     for pid, cfg in param_configs.items():
         if is_sequential_param(pid, cfg):
             continue
-        derived = cfg.get("derived")
+        derived = _cfg_derived(cfg, pid)
         arr = None
         c_levels = []
 
@@ -750,36 +818,36 @@ def compute_independent_params(param_configs, step, sfc, pl, target_date, chosen
                 if 500 in pl.get("FI", {}) and cfg.get("contours"):
                     c_levels = extract_contour_levels(pl["FI"][500] / 98.0665, cfg["contours"], cfg.get("contours_settings"))
             elif pid in ("vo850", "vo700"):
-                l = int(cfg["levelist"])
+                l = _cfg_level(cfg, pid)
                 if l in pl.get("U", {}) and l in pl.get("V", {}):
                     arr = compute_relative_vorticity(pl["U"][l], pl["V"][l], GRID_LATS, GRID_LONS)
             elif pid == "z500" and 500 in pl.get("FI", {}):
                 arr = pl["FI"][500] / 98.0665
             elif pid.startswith("z") and pid.endswith("_anom"):
-                l = int(cfg["levelist"])
+                l = _cfg_level(cfg, pid)
                 if l in pl.get("FI", {}):
-                    arr = (pl["FI"][l] / 9.80665) - get_climatology_grid(cfg["clim_key"], target_date, chosen_run, step)
+                    arr = (pl["FI"][l] / 9.80665) - get_climatology_grid(_cfg_clim_key(cfg, pid), target_date, chosen_run, step)
             elif pid.startswith("t") and pid.endswith("_anom") and not pid.startswith("tp"):
-                l = int(cfg["levelist"])
+                l = _cfg_level(cfg, pid)
                 if l in pl.get("T", {}):
-                    arr = pl["T"][l] - get_climatology_grid(cfg["clim_key"], target_date, chosen_run, step)
+                    arr = pl["T"][l] - get_climatology_grid(_cfg_clim_key(cfg, pid), target_date, chosen_run, step)
             elif pid.startswith("t") and not pid.startswith(("tp", "tadv", "tcc", "theta")):
-                l = int(cfg["levelist"])
+                l = _cfg_level(cfg, pid)
                 arr = pl.get("T", {}).get(l)
             elif pid.startswith("rh"):
-                l = int(cfg["levelist"])
+                l = _cfg_level(cfg, pid)
                 if l in pl.get("RELHUM", {}):
                     arr = _scale_pct(pl["RELHUM"][l])
             elif pid.startswith("w") and pid.endswith("_anom"):
-                l = int(cfg["levelist"])
+                l = _cfg_level(cfg, pid)
                 if l in pl.get("U", {}) and l in pl.get("V", {}):
                     spd = np.hypot(pl["U"][l], pl["V"][l])
-                    arr = (spd - get_climatology_grid(cfg["clim_key"], target_date, chosen_run, step)) * 1.943844
+                    arr = (spd - get_climatology_grid(_cfg_clim_key(cfg, pid), target_date, chosen_run, step)) * 1.943844
             elif pid.startswith("w") and pid != "w10":
-                l = int(cfg["levelist"])
+                l = _cfg_level(cfg, pid)
                 if l in pl.get("U", {}) and l in pl.get("V", {}):
                     arr = np.hypot(pl["U"][l], pl["V"][l])
-                    if cfg.get("contour_source") and l in pl.get("FI", {}) and cfg.get("contours"):
+                    if (cfg.get("contour_source") or cfg.get("contours")) and l in pl.get("FI", {}) and cfg.get("contours"):
                         c_levels = extract_contour_levels(pl["FI"][l] / 98.0665, cfg["contours"], cfg.get("contours_settings"))
             elif pid == "lr700_500_anom":
                 if all(l in pl.get("T", {}) and l in pl.get("FI", {}) for l in (700, 500)):
@@ -787,29 +855,29 @@ def compute_independent_params(param_configs, step, sfc, pl, target_date, chosen
                     lr = -(pl["T"][500] - pl["T"][700]) / dz_km
                     arr = lr - get_climatology_grid("lr700_500", target_date, chosen_run, step)
             elif pid.startswith("omega") and omega_cache:
-                lvls = cfg["levelist"]
-                if isinstance(lvls, list):
-                    parts = [omega_cache[int(l)] for l in lvls if int(l) in omega_cache]
+                lvls = _cfg_levels(cfg, pid)
+                if len(lvls) == 1:
+                    arr = omega_cache.get(lvls[0])
+                elif len(lvls) > 1:
+                    parts = [omega_cache[l] for l in lvls if l in omega_cache]
                     if len(parts) == len(lvls):
                         arr = np.mean(np.stack(parts, axis=0), axis=0)
-                else:
-                    arr = omega_cache.get(int(lvls))
             elif derived in ("ivt", "moisture_transport"):
-                lvls = [int(l) for l in cfg["levelist"]]
+                lvls = _cfg_levels(cfg, pid)
                 q_d = {l: get_q(l) for l in lvls}
                 if all(q_d[l] is not None and l in pl.get("U", {}) and l in pl.get("V", {}) for l in lvls):
                     arr = diag.compute_ivt_or_layer_transport(q_d, pl["U"], pl["V"], lvls, as_mean_gkg_ms=False)
             elif derived == "q_vector":
-                l = int(cfg["levelist"][0])
+                l = _cfg_level(cfg, pid)
                 if l in pl.get("T", {}) and l in pl.get("FI", {}):
                     arr, _ = diag.compute_q_vector(pl["T"][l], pl["FI"][l], l, GRID_LATS, GRID_LONS)
             elif derived == "q_div_layer":
-                lvls = [int(l) for l in cfg["levelist"]]
+                lvls = _cfg_levels(cfg, pid)
                 if all(l in pl.get("T", {}) and l in pl.get("FI", {}) for l in lvls):
                     divs = [diag.compute_q_vector(pl["T"][l], pl["FI"][l], l, GRID_LATS, GRID_LONS)[1] for l in lvls]
                     arr = np.mean(np.stack(divs, axis=0), axis=0)
             elif derived == "temp_adv_fronto":
-                l = int(cfg["levelist"][0])
+                l = _cfg_level(cfg, pid)
                 if all(l in pl.get(k, {}) for k in ("T", "U", "V")):
                     arr, fronto = diag.compute_temp_advection_and_frontogenesis(
                         pl["T"][l], pl["U"][l], pl["V"][l], GRID_LATS, GRID_LONS
@@ -817,7 +885,8 @@ def compute_independent_params(param_configs, step, sfc, pl, target_date, chosen
                     if cfg.get("contours"):
                         c_levels = extract_contour_levels(fronto, cfg["contours"], cfg.get("contours_settings"))
             elif derived == "sepv_layer":
-                pb, pt = max(cfg["levelist"]), min(cfg["levelist"])
+                _lv = _cfg_levels(cfg, pid)
+                pb, pt = max(_lv), min(_lv)
                 if all(l in pl.get(k, {}) for k in ("T", "U", "V") for l in (pb, pt)):
                     arr = diag.compute_layer_sepv(
                         pl["T"][pb], pl["U"][pb], pl["V"][pb], pb,
@@ -825,7 +894,7 @@ def compute_independent_params(param_configs, step, sfc, pl, target_date, chosen
                         GRID_LATS, GRID_LONS,
                     )
             elif derived == "theta_2pvu":
-                lvls = [int(l) for l in cfg["levelist"]]
+                lvls = _cfg_levels(cfg, pid)
                 if all(l in pl.get(k, {}) for k in ("T", "U", "V") for l in lvls):
                     arr = diag.compute_2pvu_theta(pl["T"], pl["U"], pl["V"], lvls, GRID_LATS, GRID_LONS)
 
@@ -867,11 +936,11 @@ def _save_seq_raw(step, sfc, pl, param_configs):
         put("gust_ms", np.hypot(sfc["U_10M"], sfc["V_10M"]))
     if "T_2M" in sfc:
         put("t2m", sfc["T_2M"])
-    if any(cfg.get("derived") == "kuchera_snow" for cfg in param_configs.values()):
+    if any(_cfg_derived(cfg, pid) == "kuchera_snow" for pid, cfg in param_configs.items()):
         td = {l: pl["T"][l] for l in (1000, 925, 850, 700, 600, 500) if l in pl.get("T", {})}
         if td:
             put("slr", diag.compute_kuchera_slr(td))
-    if any(pid == "prate" or cfg.get("derived") == "fzra" for pid, cfg in param_configs.items()):
+    if any(pid == "prate" or _cfg_derived(cfg, pid) == "fzra" for pid, cfg in param_configs.items()):
         t_al = [pl["T"][l] for l in (850, 700, 500) if l in pl.get("T", {})]
         if t_al:
             put("t_aloft_max", np.maximum.reduce(t_al))
@@ -928,7 +997,7 @@ def advance_sequential_frontier(
                     diff_mm = tp_mm
                     actual_span = max(1, step)
                 if cfg.get("anom_kind") == "precip_window":
-                    clim_mm = get_climatology_grid(cfg["clim_key"], target_date, chosen_run, step)
+                    clim_mm = get_climatology_grid(_cfg_clim_key(cfg, pid), target_date, chosen_run, step)
                     if actual_span < ih:
                         clim_mm = clim_mm * (actual_span / float(ih))
                     ready_frames[pid][step] = normalize_array((diff_mm - clim_mm) * 0.0393701, cfg)
@@ -1000,7 +1069,7 @@ def advance_sequential_frontier(
             seq_state["kuchera_run"] = k_run
             seq_state.setdefault("kuchera_hist", {})[step] = k_run.copy()
             for pid, cfg in param_configs.items():
-                if cfg.get("derived") != "kuchera_snow":
+                if _cfg_derived(cfg, pid) != "kuchera_snow":
                     continue
                 ih = cfg.get("interval_hours")
                 if ih:
@@ -1020,7 +1089,7 @@ def advance_sequential_frontier(
             seq_state["sd_base0"] = hsnow_in.copy()
         seq_state.setdefault("sd_hist", {})[step] = hsnow_in
         for pid, cfg in param_configs.items():
-            if cfg.get("derived") != "snow_depth":
+            if _cfg_derived(cfg, pid) != "snow_depth":
                 continue
             ih = cfg.get("interval_hours")
             if ih:
@@ -1047,7 +1116,7 @@ def advance_sequential_frontier(
         seq_state["fzra_run"] = f_run
         seq_state.setdefault("fzra_hist", {})[step] = f_run.copy()
         for pid, cfg in param_configs.items():
-            if cfg.get("derived") != "fzra":
+            if _cfg_derived(cfg, pid) != "fzra":
                 continue
             ih = cfg.get("interval_hours")
             if ih:
