@@ -40,6 +40,9 @@ jobs:
           - name: batch-4-rh-omega-dynamics
             prune_flag: --no-prune
             params: "rh1000 rh925 rh850 rh700 rh600 rh500 rh400 rh300 rh250 rh200 rh150 rh100 rh50 omega850 omega700 omega500 omega850_700 omega700_500 mt_1000_700 mt_850_700 mt_850_500 mt_700_500 ivt tadv_1000 tadv_925 tadv_850 tadv_700 theta_2pvu sepv_700_500 sepv_850_700"
+          - name: batch-5-cubes
+            prune_flag: --no-prune
+            params: "--cubes-only"
 
     name: ICON ${{ matrix.name }}
 
@@ -62,6 +65,7 @@ jobs:
       run: |
         python -m pip install --upgrade pip
         pip install -r requirements.txt
+        pip install "huggingface_hub>=0.30.0"
 
     - name: Cache ICON Grid #26 Lookup
       uses: actions/cache@v4

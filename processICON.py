@@ -1438,12 +1438,124 @@ def run_live_batch(param_keys, target_date, chosen_run, batch_label="batch", run
     print(f"\n🎉 [{batch_label}] ICON Global {target_date} {chosen_run}z finished ({len(processed_steps)}/{len(forecast_steps)} steps).")
 
 
+def run_live_icon_cubes(target_date, chosen_run):
+    from cube_packer import CubeCoordinator, CUBE_LEVELS, OMEGA_LEVELS
+
+    forecast_steps = get_forecast_steps(chosen_run)
+    chunk_plan = build_chunk_plan(forecast_steps)
+    work_dir = os.path.join("/tmp", f"icon_cubes_{target_date}_{chosen_run}z")
+    if os.path.exists(work_dir):
+        shutil.rmtree(work_dir, ignore_errors=True)
+    os.makedirs(work_dir, exist_ok=True)
+
+    nn_idx = get_icon_nn_indices(target_date, chosen_run)
+    sfc_vars = ["PS", "T_2M", "TD_2M", "U_10M", "V_10M"]
+    pl_specs = []
+    for l in ICON_PL_LEVELS:
+        li = int(l)
+        pl_specs.extend([("U", li), ("V", li)])
+    for l in CUBE_LEVELS:
+        li = int(l)
+        pl_specs.extend([("T", li), ("RELHUM", li), ("FI", li)])
+    pl_specs = sorted(set(pl_specs))
+
+    cube_coord = CubeCoordinator("icon", target_date, chosen_run, (GRID_H, GRID_W), work_dir, lon_max=179.875)
+    processed_steps, skipped_steps = set(), set()
+    gap_first_seen = {}
+    next_chunk_idx = 0
+    last_progress = time.monotonic()
+
+    def _seal_chunk(c_idx, c_steps):
+        stage_dir = os.path.join(work_dir, f"stage_c{c_idx}")
+        os.makedirs(stage_dir, exist_ok=True)
+        try:
+            n_tiles = cube_coord.seal_block_into_staging(c_idx, c_steps, stage_dir, gzip_threads=4)
+            if n_tiles > 0:
+                msg = f"ICON {target_date} {chosen_run}z [cubes] block {c_idx} (F{c_steps[0]:03d}-F{c_steps[-1]:03d}, {n_tiles} tiles)"
+                print(f"  📦 {msg}", flush=True)
+                upload_staging_to_bucket(stage_dir, msg)
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+
+    try:
+        while len(processed_steps | skipped_steps) < len(forecast_steps):
+            avail = list_available_icon_steps(target_date, chosen_run, need_pl=True)
+            pending = [s for s in forecast_steps if s in avail and s not in processed_steps and s not in skipped_steps]
+
+            if pending:
+                for step in pending:
+                    sfc, pl = download_hour_fields(target_date, chosen_run, step, sfc_vars, pl_specs, nn_idx)
+                    if not pl or 500 not in pl.get("T", {}):
+                        continue
+
+                    omega_d = _compute_kinematic_omega_pa_s(pl.get("U", {}), pl.get("V", {}), GRID_LATS, GRID_LONS)
+                    fields = {}
+                    for l in CUBE_LEVELS:
+                        li = int(l)
+                        fields[("pl", "t", li)] = pl.get("T", {}).get(li)
+                        rh_raw = pl.get("RELHUM", {}).get(li)
+                        fields[("pl", "r", li)] = _scale_pct(rh_raw) if rh_raw is not None else None
+                        fields[("pl", "u", li)] = pl.get("U", {}).get(li)
+                        fields[("pl", "v", li)] = pl.get("V", {}).get(li)
+                        fi_raw = pl.get("FI", {}).get(li)
+                        fields[("pl", "gh", li)] = (fi_raw / 9.80665) if fi_raw is not None else None
+                    for l in OMEGA_LEVELS:
+                        li = int(l)
+                        fields[("pl", "w", li)] = omega_d.get(li)
+
+                    fields[("sfc", "sp", None)] = sfc.get("PS")
+                    fields[("sfc", "t2m", None)] = sfc.get("T_2M")
+                    fields[("sfc", "2d", None)] = sfc.get("TD_2M")
+                    fields[("sfc", "10u", None)] = sfc.get("U_10M")
+                    fields[("sfc", "10v", None)] = sfc.get("V_10M")
+
+                    cube_coord.stage_step(step, fields)
+                    sfc.clear()
+                    pl.clear()
+                    fields.clear()
+                    processed_steps.add(step)
+                    last_progress = time.monotonic()
+                    print(f"  🧊 [icon-cube] Staged F{step:03d} ({len(processed_steps)}/{len(forecast_steps)})", flush=True)
+
+                    while next_chunk_idx < len(chunk_plan):
+                        c_steps = chunk_plan[next_chunk_idx]
+                        if all(st in (processed_steps | skipped_steps) for st in c_steps):
+                            _seal_chunk(next_chunk_idx, c_steps)
+                            next_chunk_idx += 1
+                        else:
+                            break
+            else:
+                now = time.monotonic()
+                if avail:
+                    max_avail = max(avail)
+                    for s in forecast_steps:
+                        if s < max_avail and s not in processed_steps and s not in skipped_steps:
+                            gap_first_seen.setdefault(s, now)
+                            if now - gap_first_seen[s] >= GAP_SKIP_SEC:
+                                skipped_steps.add(s)
+                                while next_chunk_idx < len(chunk_plan) and all(st in (processed_steps | skipped_steps) for st in chunk_plan[next_chunk_idx]):
+                                    _seal_chunk(next_chunk_idx, chunk_plan[next_chunk_idx])
+                                    next_chunk_idx += 1
+                limit = INITIAL_WAIT_TIMEOUT_SEC if not processed_steps else STALL_TIMEOUT_SEC
+                if now - last_progress >= limit:
+                    while next_chunk_idx < len(chunk_plan):
+                        if any(st in processed_steps for st in chunk_plan[next_chunk_idx]):
+                            _seal_chunk(next_chunk_idx, chunk_plan[next_chunk_idx])
+                        next_chunk_idx += 1
+                    break
+                time.sleep(POLL_INTERVAL_SEC)
+    finally:
+        shutil.rmtree(RAW_STAGE_DIR, ignore_errors=True)
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
     custom_run = None
     custom_date = None
     run_prune = False
     batch_label = "batch"
+    cubes_only = False
     params = []
 
     i = 0
@@ -1452,15 +1564,23 @@ if __name__ == "__main__":
             custom_run = args[i + 1]; i += 2
         elif args[i] == "--date" and i + 1 < len(args):
             custom_date = args[i + 1]; i += 2
+        elif args[i] == "--label" and i + 1 < len(args):
+            batch_label = args[i + 1]; i += 2
         elif args[i] == "--batch-label" and i + 1 < len(args):
             batch_label = args[i + 1]; i += 2
         elif args[i] == "--prune":
             run_prune = True; i += 1
         elif args[i] == "--no-prune":
             run_prune = False; i += 1
+        elif args[i] == "--cubes-only":
+            cubes_only = True; i += 1
         else:
             params.append(args[i]); i += 1
 
+    if cubes_only:
+        run_h, run_d = resolve_run_cycle(custom_run, custom_date)
+        run_live_icon_cubes(run_d, run_h)
+        sys.exit(0)
     if not params:
         params = list(load_all_parameter_configs().keys())
     run_h, run_d = resolve_run_cycle(custom_run, custom_date)
